@@ -1,21 +1,38 @@
-  services:
-    minecraft-server:
-      build: .
-      ports:
-        - "25565:25565"
-      volumes:
-        - ./minecraft-data:/data
-      networks:
-        - minecraft-network
-      restart: always
-      container_name: minecraft-server-1.21.11
-    rcon:
-      image: outdead/rcon:latest
-      command: /bin/sh -c "tail -f README.md"
-      networks:
-        - minecraft-network
-      restart: always
-      container_name: rcon-minecraft
-  networks:
-    minecraft-network:
-      driver: bridge
+services:
+  minecraft-server:
+    image: &minecraft-image itzg/minecraft-server:${MINECRAFT_IMAGE_TAG:-2026.11.1-java25}
+    environment:
+      EULA: "TRUE"
+      TYPE: "${MINECRAFT_TYPE:-VANILLA}"
+      VERSION: "${MINECRAFT_VERSION:-1.21.11}"
+      FORGE_VERSION: "${MINECRAFT_FORGE_VERSION:-RECOMMENDED}"
+      INIT_MEMORY: "${MINECRAFT_XMS:-1G}"
+      MAX_MEMORY: "${MINECRAFT_XMX:-3G}"
+      UID: "${MINECRAFT_UID:-1000}"
+      GID: "${MINECRAFT_GID:-1000}"
+      ENABLE_RCON: "true"
+      REPLACE_ENV_VARIABLES: "false"
+    ports:
+      - "${MINECRAFT_PORT:-${MINECRAFT_DEFAULT_PORT:-25565}}:25565"
+    volumes:
+      - "${MINECRAFT_DATA_DIR:-./minecraft-data}:/data"
+    stop_grace_period: 2m
+    restart: unless-stopped
+
+  backup:
+    profiles: [maintenance]
+    image: *minecraft-image
+    network_mode: none
+    environment:
+      BACKUP_OWNER: "${MINECRAFT_BACKUP_OWNER:-0:0}"
+      BACKUP_MODE: "${MINECRAFT_BACKUP_MODE:-offline}"
+      BACKUP_DIRECTORY: "${MINECRAFT_BACKUP_DIR:-./minecraft-data-backup}"
+      BACKUP_KEEP_HOURLY: "${MINECRAFT_BACKUP_KEEP_HOURLY:-24}"
+      BACKUP_KEEP_DAILY: "${MINECRAFT_BACKUP_KEEP_DAILY:-7}"
+      BACKUP_KEEP_WEEKLY: "${MINECRAFT_BACKUP_KEEP_WEEKLY:-4}"
+      BACKUP_KEEP_MONTHLY: "${MINECRAFT_BACKUP_KEEP_MONTHLY:-6}"
+    volumes:
+      - "${MINECRAFT_DATA_DIR:-./minecraft-data}:/data:ro"
+      - "${MINECRAFT_BACKUP_DIR:-./minecraft-data-backup}:/backup"
+      - ./scripts/backup.sh:/usr/local/bin/minecraft-backup.sh:ro
+    entrypoint: ["/bin/bash", "/usr/local/bin/minecraft-backup.sh"]

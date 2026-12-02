@@ -1,267 +1,348 @@
-#!/bin/bash
-DIVIDER="============================================================"
-RCON_PASSWORD="1234"
-RCON_PORT="25575"
-SERVER_PORT="25565"
-CONTAINER_NAME_MC="minecraft-server-1.21.11"
-CONTAINER_NAME_RCON="rcon-minecraft"
+#!/usr/bin/env bash
+set -euo pipefail
 
-MC_IP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' $CONTAINER_NAME_MC)
+usage() {
+  cat <<'HELP'
+Usage: minecraft-server.sh [--server NAME] COMMAND [OPTIONS]
 
-function save_world {
-  echo "$DIVIDER"
-  echo "                   Saving the Game"
-  echo "$DIVIDER"
-  docker exec -i $CONTAINER_NAME_RCON ./rcon -a ${MC_IP}:${RCON_PORT} -p ${RCON_PASSWORD} save-all
-  rc=$?
-  if [ $rc -eq 0 ]; then
-    echo "Game saved successfully."
-  else
-    echo "Error: Save command failed with code $rc."
-  fi
-  echo ""
+  start       Start the server and wait until it is ready.
+  upgrade     Back up the data, apply configuration, and start the server.
+  configure   Save settings for the next start or backup.
+  stop        Stop the server gracefully.
+  restart     Restart the existing container and wait until it is ready.
+  info        Show the port, container status, and online players.
+  logs        Follow the server logs.
+  save        Flush the world to disk.
+  backup      Archive the server data without interrupting a running server.
+  backup-schedule [CRON]  Set or show the backup schedule.
+  backup-unschedule       Remove the backup schedule.
+  command     Send a Minecraft command, e.g. command "say Hello".
+  help        Show this help.
+
+Options for configure, start and upgrade, saved for the selected server:
+  --version VERSION          Minecraft version, e.g. 26.3
+  --xms SIZE --xmx SIZE       Initial and maximum Java heap, e.g. 1G and 3G
+  --port PORT                Host port, or 0 for an automatic port
+  --type TYPE                Server type, e.g. VANILLA or FORGE
+  --image-tag TAG            itzg image tag, e.g. 2026.11.1-java17
+  --forge-version VERSION    Forge loader version
+  --uid ID --gid ID          User and group IDs for server data
+  --keep-hourly COUNT        Hourly backup intervals to keep
+  --keep-daily COUNT         Daily backup intervals to keep
+  --keep-weekly COUNT        Weekly backup intervals to keep
+  --keep-monthly COUNT       Monthly backup intervals to keep
+
+Example:
+  ./minecraft-server.sh --server survival start --version 26.3 --xms 1G --xmx 3G --port 25566
+HELP
 }
 
-function restart_server {
-  echo "$DIVIDER"
-  echo "                 Restarting Server"
-  echo "$DIVIDER"
-  docker exec -i $CONTAINER_NAME_RCON ./rcon -a ${MC_IP}:${RCON_PORT} -p ${RCON_PASSWORD} stop
-  rc_stop=$?
-  if [ $rc_stop -ne 0 ]; then
-    echo "Error: Stop command failed with code $rc_stop."
-  else
-    echo "Server stop command executed successfully."
-  fi
-  sleep 5
-  echo "Restarting containers with docker-compose..."
-  docker-compose restart
-  rc_restart=$?
-  if [ $rc_restart -ne 0 ]; then
-    echo "Error: docker-compose restart failed with code $rc_restart."
-  else
-    echo "Server restarted successfully."
-    sleep 2
-    info
-  fi
-  echo ""
+die() {
+  printf '%s\n' "$*" >&2
+  exit 1
 }
 
-function stop_server {
-  echo "$DIVIDER"
-  echo "                  Stopping Server"
-  echo "$DIVIDER"
-  docker exec -i $CONTAINER_NAME_RCON ./rcon -a ${MC_IP}:${RCON_PORT} -p ${RCON_PASSWORD} stop
-  rc_stop=$?
-  if [ $rc_stop -ne 0 ]; then
-    echo "Error: Stop command failed with code $rc_stop."
-  else
-    echo "Server stop command executed successfully."
-  fi
-  sleep 5
-  echo "Stopping containers with docker-compose..."
-  docker-compose stop
-  rc_dc=$?
-  if [ $rc_dc -ne 0 ]; then
-    echo "Error: docker-compose stop failed with code $rc_dc."
-  else
-    echo "Containers stopped successfully."
-  fi
-  echo ""
-}
-
-function start_server {
-  echo "$DIVIDER"
-  echo "                  Starting Server"
-  echo "$DIVIDER"
-  docker-compose up -d
-  rc=$?
-  if [ $rc -ne 0 ]; then
-    echo "Error: docker-compose up failed with code $rc."
-  else
-    echo "Containers started successfully."
-    sleep 2
-    info
-  fi
-  echo ""
-}
-
-function rebuild_server {
-  echo "$DIVIDER"
-  echo "                 Rebuilding Server"
-  echo "$DIVIDER"
-  sudo rm -rf minecraft-data/world && docker-compose up --build -d
-  rc=$?
-  if [ $rc -ne 0 ]; then
-    echo "Error: Rebuild failed with code $rc."
-  else
-    echo "Server rebuilt successfully."
-    sleep 2
-    info
-  fi
-  echo ""
-}
-
-function cron_on {
-  SCRIPT_PATH=$(realpath "$0")
-  CRON_JOB="*/15 * * * * ${SCRIPT_PATH} save"
-  (crontab -l 2>/dev/null | grep -v -F "${SCRIPT_PATH} save"; echo "$CRON_JOB") | crontab -
-  echo "$DIVIDER"
-  echo "          Cron job added for auto save every 15 minutes."
-  echo "$DIVIDER"
-  echo ""
-}
-
-function cron_off {
-  SCRIPT_PATH=$(realpath "$0")
-  (crontab -l 2>/dev/null | grep -v -F "${SCRIPT_PATH} save") | crontab -
-  echo "$DIVIDER"
-  echo "           Cron job for auto save removed."
-  echo "$DIVIDER"
-  echo ""
-}
-
-function send_command {
-  if [ $# -eq 0 ]; then
-    echo "Usage: $0 command <rcon_command>"
-    exit 1
-  fi
-  CMD="$*"
-  echo "$DIVIDER"
-  echo "                 Sending Command"
-  echo "$DIVIDER"
-  echo "Command: $CMD"
-  OUTPUT=$(docker exec -i $CONTAINER_NAME_RCON ./rcon -a ${MC_IP}:${RCON_PORT} -p ${RCON_PASSWORD} "$CMD")
-  RC=$?
-  if [ $RC -eq 0 ]; then
-    echo "Command executed successfully."
-    # Если команда не начинается с /say, показываем её вывод
-    if [[ "$CMD" != "/say"* ]]; then
-      echo "Output: $OUTPUT"
-    fi
-  else
-    echo "Error: Command execution failed with code $RC."
-  fi
-  echo "$DIVIDER"
-  echo ""
-}
-
-function info {
-  HOST_IP=$(hostname -I | awk '{print $1}')
-  echo "$DIVIDER"
-  echo "                   Server Info"
-  echo "$DIVIDER"
-  echo "Host IP: ${HOST_IP}:${SERVER_PORT}"
-  echo "Container IP: ${MC_IP}:${SERVER_PORT}"
-  players_output=$(docker exec -i $CONTAINER_NAME_RCON ./rcon -a ${MC_IP}:${RCON_PORT} -p ${RCON_PASSWORD} list)
-  players=$(echo "$players_output" | awk '{print $3}')
-  if [ -z "$players" ]; then
-    players="N/A (unable to retrieve)"
-  fi
-  echo "Online Players: $players"
-  world_size=$(du -sh ./minecraft-data/world 2>/dev/null | awk '{print $1}')
-  if [ -z "$world_size" ]; then
-    world_size="N/A"
-  fi
-  echo "World Size: $world_size"
-  echo ""
-  echo "$DIVIDER"
-  echo "                 Game Time Info"
-  echo "$DIVIDER"
-  GAME_DAY_OUTPUT=$(docker exec -i $CONTAINER_NAME_RCON ./rcon -a ${MC_IP}:${RCON_PORT} -p ${RCON_PASSWORD} "/time query day")
-  game_day=$(echo "$GAME_DAY_OUTPUT" | awk '{print $4}')
-  if [ -z "$game_day" ]; then
-    echo "Could not retrieve game day."
-  else
-    echo "Minecraft Day: $game_day"
-    real_time_minutes=$(( game_day * 20 ))
-    real_days=$(( real_time_minutes / 1440 ))
-    real_hours=$(( (real_time_minutes % 1440) / 60 ))
-    echo "Real Time: ${real_days} days, ${real_hours} hours"
-    # Отправляем в чат сервера информацию, не отображая вывод
-    send_command "/say Server running for ${real_days} days and ${real_hours} hours in real time (Game Day: $game_day)" > /dev/null 2>&1
-  fi
-  echo ""
-  echo "$DIVIDER"
-  echo "                  Cron Info"
-  echo "$DIVIDER"
-  SCRIPT_PATH=$(realpath "$0")
-  cron_exists=$(crontab -l 2>/dev/null | grep -F "$SCRIPT_PATH" | grep -F "save")
-  if [ -z "$cron_exists" ]; then
-    echo "Cron job for auto save: Not enabled."
-  else
-    echo "Cron job for auto save: Enabled."
-  fi
-  LAST_SAVE=$(grep "\[Rcon: Saved the game\]" minecraft-data/logs/latest.log | tail -n 1)
-  if [ -n "$LAST_SAVE" ]; then
-    LAST_SAVE_TIME=$(echo "$LAST_SAVE" | sed -n 's/^\[\([^]]*\)\].*/\1/p')
-    echo "Last Save: $LAST_SAVE_TIME"
-  else
-    echo "Last Save: Never"
-  fi
-  echo "$DIVIDER"
-  echo ""
-}
-
-function help {
-  echo "$DIVIDER"
-  echo "                 Help Information"
-  echo "$DIVIDER"
-  echo "Usage: $0 {save|restart|stop|start|rebuild|cron_on|cron_off|info|command|help}"
-  echo " save      - Save the game world"
-  echo " restart   - Stop the server and restart containers"
-  echo " stop      - Stop the server and containers"
-  echo " start     - Start the containers"
-  echo " rebuild   - Rebuild the server (remove world data)"
-  echo " cron_on   - Enable auto-save cron job (every 15 minutes)"
-  echo " cron_off  - Disable auto-save cron job"
-  echo " info      - Show server info and cron status, including game time info"
-  echo " command   - Send an rcon command. Usage: $0 command \"rcon_command\""
-  echo " help      - Show this help message"
-  echo "$DIVIDER"
-  echo ""
-}
-
-if [ -z "$1" ]; then
-  info
-  help
-  exit 0
+server=
+if [[ ${1:-} == --server ]]; then
+  [[ -n ${2:-} ]] || die 'Missing server name.'
+  server=$2
+  shift 2
 fi
 
-case "$1" in
-  save)
-    save_world
+action=${1:-help}
+if (( $# > 0 )); then
+  shift
+fi
+if [[ $action == help || $action == --help || $action == -h ]]; then
+  usage
+  exit 0
+fi
+if [[ $action == rebuild ]]; then
+  action=upgrade
+fi
+
+declare -A settings=()
+if [[ $action == start || $action == upgrade || $action == configure ]]; then
+  while (( $# > 0 )); do
+    option=$1
+    value=${2:-}
+    [[ -n $value ]] || die "Missing value for $option."
+    case $option in
+      --version) key=MINECRAFT_VERSION ;;
+      --xms) key=MINECRAFT_XMS ;;
+      --xmx) key=MINECRAFT_XMX ;;
+      --port) key=MINECRAFT_PORT ;;
+      --type) key=MINECRAFT_TYPE ;;
+      --image-tag) key=MINECRAFT_IMAGE_TAG ;;
+      --forge-version) key=MINECRAFT_FORGE_VERSION ;;
+      --uid) key=MINECRAFT_UID ;;
+      --gid) key=MINECRAFT_GID ;;
+      --keep-hourly) key=MINECRAFT_BACKUP_KEEP_HOURLY ;;
+      --keep-daily) key=MINECRAFT_BACKUP_KEEP_DAILY ;;
+      --keep-weekly) key=MINECRAFT_BACKUP_KEEP_WEEKLY ;;
+      --keep-monthly) key=MINECRAFT_BACKUP_KEEP_MONTHLY ;;
+      *) die "Unknown option: $option" ;;
+    esac
+    case $option in
+      --port)
+        [[ $value =~ ^(0|[1-9][0-9]{0,4})$ ]] && (( value <= 65535 )) ||
+          die 'Port must be between 0 and 65535.'
+        ;;
+      --uid|--gid|--keep-*)
+        [[ $value =~ ^[0-9]{1,9}$ ]] || die "Expected a non-negative integer for $option."
+        ;;
+      --xms|--xmx)
+        [[ $value =~ ^[1-9][0-9]*[kKmMgG]?$ ]] || die "Invalid heap size: $value"
+        ;;
+      *)
+        [[ $value =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || die "Invalid value for $option."
+        ;;
+    esac
+    settings[$key]=$value
+    shift 2
+  done
+elif [[ $action == backup-schedule ]]; then
+  (( $# <= 1 )) || die "Pass the cron expression as a single quoted argument."
+elif [[ $action == command ]]; then
+  (( $# > 0 )) || die 'Pass a Minecraft command.'
+else
+  (( $# == 0 )) || die "Unexpected arguments for $action."
+fi
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+project_dir=$PWD
+default_project=${COMPOSE_PROJECT_NAME:-${project_dir##*/}}
+project=${server:-$default_project}
+[[ $project =~ ^[a-z0-9][a-z0-9_-]*$ ]] ||
+  die 'Use a server name containing lowercase letters, digits, hyphens or underscores.'
+
+settings_dir=$project_dir/.minecraft-server
+settings_file=$settings_dir/$project.env
+env_files=(--env-file /dev/null)
+
+if [[ $project == "$default_project" ]]; then
+  if [[ -f .env ]]; then
+    env_files=(--env-file .env)
+  fi
+else
+  export MINECRAFT_DATA_DIR=./minecraft-data-$project
+  export MINECRAFT_BACKUP_DIR=./minecraft-data-backup-$project
+  export MINECRAFT_DEFAULT_PORT=0
+fi
+
+compose() {
+  local files=("${env_files[@]}")
+  if [[ -f $settings_file ]]; then
+    files+=(--env-file "$settings_file")
+  fi
+  docker compose -f docker-compose.yaml -p "$project" "${files[@]}" "$@"
+}
+
+save_settings() {
+  local key value temporary
+
+  for key in "${!settings[@]}"; do
+    export "$key=${settings[$key]}"
+  done
+
+  if [[ -f $settings_file ]]; then
+    while IFS='=' read -r key value; do
+      if [[ -n $key && ! ${settings[$key]+saved} ]]; then
+        settings[$key]=$value
+      fi
+    done < "$settings_file"
+  fi
+
+  temporary=$(mktemp "$settings_dir/$project.XXXXXX")
+  for key in "${!settings[@]}"; do
+    printf '%s=%s\n' "$key" "${settings[$key]}"
+  done > "$temporary"
+  mv -f -- "$temporary" "$settings_file"
+}
+
+run_backup() {
+  MINECRAFT_BACKUP_MODE="$1" MINECRAFT_BACKUP_OWNER="$(id -u):$(id -g)" \
+    compose run --rm --no-deps -T backup
+}
+
+restore_automatic_saves() {
+  local backup_status=$1 response attempt
+  trap - EXIT
+  trap '' HUP INT TERM
+
+  for attempt in 1 2 3; do
+    if response=$(compose exec -T minecraft-server timeout 30 rcon-cli -- save-on) &&
+      [[ $response == *"Automatic saving is now enabled"* || $response == *"Saving is already turned on"* ]]; then
+      printf '%s\n' "$response"
+      exit "$backup_status"
+    fi
+    sleep 1
+  done
+
+  die 'Could not re-enable automatic saving. Send save-on to the server through RCON.'
+}
+
+online_snapshot() (
+  local response
+  trap 'restore_automatic_saves "$?"' EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  response=$(rcon save-off)
+  [[ $response == *"Automatic saving is now disabled"* || $response == *"Saving is already turned off"* ]] ||
+    die "Could not pause automatic saving: $response"
+  printf '%s\n' "$response"
+
+  response=$(rcon 'save-all flush')
+  [[ $response == *"Saved the game"* ]] || die "Could not flush the world: $response"
+  printf '%s\n' "$response"
+  run_backup online
+)
+
+snapshot() {
+  local server_state status=0
+  server_state=$(compose ps -a --format '{{.State}}' minecraft-server)
+
+  if [[ $1 == manual ]]; then
+    case $server_state in
+      running) online_snapshot ;;
+      ''|created|exited|dead) run_backup offline ;;
+      *) die "Cannot back up the server while its state is $server_state." ;;
+    esac
+    return
+  fi
+
+  compose stop minecraft-server
+  run_backup offline || status=$?
+  if [[ $status != 0 && ( $server_state == running || $server_state == restarting ) ]]; then
+    compose up --wait --wait-timeout 300 --no-recreate minecraft-server
+  fi
+  return "$status"
+}
+
+valid_cron_expression() {
+  awk '
+    NR != 1 || NF != 5 { exit 1 }
+    {
+      split("0 0 1 1 0", minimum)
+      split("59 23 31 12 7", maximum)
+      for (field = 1; field <= 5; field++) {
+        count = split($field, terms, ",")
+        for (term_index = 1; term_index <= count; term_index++) {
+          term = terms[term_index]
+          if (term !~ /^([*]|[0-9][0-9]?(-[0-9][0-9]?)?)(\/[1-9][0-9]?)?$/) exit 1
+          split(term, stride, "/")
+          if (stride[1] == "*") continue
+          bound_count = split(stride[1], bounds, "-")
+          first = bounds[1] + 0
+          last = bound_count == 2 ? bounds[2] + 0 : first
+          if (first < minimum[field] || last > maximum[field] || first > last) exit 1
+        }
+      }
+    }
+  ' <<< "$1"
+}
+
+manage_backup_schedule() {
+  local schedule=${1:-} installed checksum marker current remaining quoted_script
+
+  if (( $# > 0 )); then
+    valid_cron_expression "$schedule" || die 'Pass a five-field cron expression, for example "0 4 * * *".'
+    [[ $default_project =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die 'Invalid default Compose project name.'
+    [[ $project_dir != *$'\n'* ]] || die 'A cron job cannot use a path containing a newline.'
+  fi
+
+  command -v crontab >/dev/null || die 'Install cron on the host to manage backup schedules.'
+  if [[ $action == backup-unschedule || -n $schedule ]]; then
+    mkdir -p -- "$settings_dir"
+    exec {cron_lock}>"$settings_dir/.backup-crontab.lock"
+    flock -n "$cron_lock" || die 'Another backup schedule command is already running.'
+  fi
+
+  installed=$(LC_ALL=C crontab -l 2>&1) || {
+    [[ $installed == 'no crontab for '* ]] || die "$installed"
+    installed=
+  }
+  checksum=$(printf '%s\0%s' "$project_dir" "$project" | sha256sum)
+  marker="# minecraft-backup:${checksum%% *}"
+  current=$(awk -v suffix=" $marker" '
+    substr($0, length($0) - length(suffix) + 1) == suffix { print $1, $2, $3, $4, $5 }
+  ' <<< "$installed")
+
+  if [[ -z $schedule && ( $action == backup-schedule || -z $current ) ]]; then
+    printf '%s\n' "${current:-No backup schedule for $project.}"
+    return
+  fi
+
+  remaining=$(awk -v suffix=" $marker" '
+    substr($0, length($0) - length(suffix) + 1) != suffix
+  ' <<< "$installed")
+  quoted_script=${project_dir//\'/\'\\\'\'}/minecraft-server.sh
+  quoted_script=${quoted_script//%/\\%}
+
+  {
+    if [[ -n $remaining ]]; then
+      printf '%s\n' "$remaining"
+    fi
+    if [[ -n $schedule ]]; then
+      printf "%s COMPOSE_PROJECT_NAME=%s '%s' --server %s backup %s\n" \
+        "$schedule" "$default_project" "$quoted_script" "$project" "$marker"
+    fi
+  } | crontab -
+
+  if [[ -n $schedule ]]; then
+    printf 'Backup schedule for %s is %s\n' "$project" "$schedule"
+  else
+    printf 'Removed the backup schedule for %s.\n' "$project"
+  fi
+}
+
+rcon() {
+  compose exec -T minecraft-server rcon-cli -- "$@"
+}
+
+case $action in
+  start|upgrade|configure|stop|restart|backup)
+    mkdir -p -- "$settings_dir"
+    exec {lock}>"$settings_dir/$project.lock"
+    flock -n "$lock" || die 'Another management command is already running.'
     ;;
+esac
+
+case $action in
+  configure)
+    [[ ${settings[*]+selected} ]] || die "Pass at least one setting. See help."
+    save_settings
+    printf "Saved configuration for %s.\n" "$project"
+    ;;
+  start|upgrade)
+    if [[ $action == upgrade || ${settings[MINECRAFT_VERSION]+selected} ]]; then
+      snapshot leave-stopped
+    fi
+    if [[ ${settings[*]+selected} ]]; then
+      save_settings
+    fi
+    compose up --wait --wait-timeout 300 --remove-orphans minecraft-server
+    compose port minecraft-server 25565
+    ;;
+  stop) compose stop minecraft-server ;;
   restart)
-    restart_server
-    ;;
-  stop)
-    stop_server
-    ;;
-  start)
-    start_server
-    ;;
-  rebuild)
-    rebuild_server
-    ;;
-  cron_on)
-    cron_on
-    ;;
-  cron_off)
-    cron_off
+    container_id=$(compose ps -a -q minecraft-server)
+    [[ -n $container_id ]] || die 'Server container does not exist. Use start first.'
+    compose stop minecraft-server
+    compose up --wait --wait-timeout 300 --no-recreate minecraft-server
     ;;
   info)
-    info
+    compose ps -a minecraft-server
+    if [[ $(compose ps --status running --format '{{.Health}}' minecraft-server) == healthy ]]; then
+      rcon list
+    fi
     ;;
-  command)
-    shift
-    send_command "$@"
-    ;;
-  help)
-    help
-    ;;
-  *)
-    echo "Usage: $0 {save|restart|stop|start|rebuild|cron_on|cron_off|info|command|help}"
-    exit 1
-    ;;
+  logs) compose logs --follow minecraft-server ;;
+  save) rcon 'save-all flush' ;;
+  backup) snapshot manual ;;
+  backup-schedule|backup-unschedule) manage_backup_schedule "$@" ;;
+  command) rcon "$@" ;;
+  *) die "Unknown command: $action. See help." ;;
 esac

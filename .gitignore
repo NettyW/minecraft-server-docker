@@ -1,3 +1,4 @@
 server.jar
 minecraft-data*
 .env
+.minecraft-server/
