@@ -4,13 +4,14 @@ set -euo pipefail
 usage() {
   cat <<'HELP'
 Usage: minecraft-server.sh [--server NAME] COMMAND [OPTIONS]
+Without --server, use the primary server or the only existing named server.
 
   start       Start the server and wait until it is ready.
   upgrade     Back up the data, apply configuration, and start the server.
   configure   Save settings for the next start or backup.
   stop        Stop the server gracefully.
   restart     Restart the existing container and wait until it is ready.
-  info        Show the port, container status, and online players.
+  info        Show server status, players, world statistics, and backup schedule.
   logs        Follow the server logs.
   save        Flush the world to disk.
   backup      Archive the server data without interrupting a running server.
@@ -109,10 +110,47 @@ else
   (( $# == 0 )) || die "Unexpected arguments for $action."
 fi
 
+find_existing_project() {
+  local listed candidate
+  local -a candidates
+
+  listed=$(docker ps -a \
+    --filter "label=com.docker.compose.project.working_dir=$project_dir" \
+    --filter 'label=com.docker.compose.service=minecraft-server' \
+    --filter 'label=com.docker.compose.project' \
+    --format '{{.Label "com.docker.compose.project"}}' 2>/dev/null | sort -u) || listed=
+  if [[ -z $listed ]]; then
+    printf '%s\n' "$default_project"
+    return
+  fi
+
+  mapfile -t candidates <<< "$listed"
+  for candidate in "${candidates[@]}"; do
+    if [[ $candidate == "$default_project" ]]; then
+      printf '%s\n' "$default_project"
+      return
+    fi
+  done
+
+  if (( ${#candidates[@]} == 1 )); then
+    printf '%s\n' "${candidates[0]}"
+    return
+  fi
+
+  die "Several servers exist in this repository (${candidates[*]}). Use --server NAME."
+}
+
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 project_dir=$PWD
 default_project=${COMPOSE_PROJECT_NAME:-${project_dir##*/}}
 project=${server:-$default_project}
+case $action in
+  start|upgrade|configure|stop|restart|info|logs|save|backup|backup-schedule|backup-unschedule|command)
+    if [[ -z $server && -z ${COMPOSE_PROJECT_NAME:-} ]]; then
+      project=$(find_existing_project)
+    fi
+    ;;
+esac
 [[ $project =~ ^[a-z0-9][a-z0-9_-]*$ ]] ||
   die 'Use a server name containing lowercase letters, digits, hyphens or underscores.'
 
@@ -244,8 +282,30 @@ valid_cron_expression() {
   ' <<< "$1"
 }
 
+read_crontab() {
+  local installed
+  if installed=$(LC_ALL=C crontab -l 2>&1); then
+    printf '%s\n' "$installed"
+  elif [[ $installed != 'no crontab for '* ]]; then
+    printf '%s\n' "$installed" >&2
+    return 1
+  fi
+}
+
+backup_schedule_marker() {
+  local checksum
+  checksum=$(printf '%s\0%s' "$project_dir" "$project" | sha256sum)
+  printf '# minecraft-backup:%s\n' "${checksum%% *}"
+}
+
+read_backup_schedule() {
+  awk -v suffix=" $1" '
+    substr($0, length($0) - length(suffix) + 1) == suffix { print $1, $2, $3, $4, $5 }
+  '
+}
+
 manage_backup_schedule() {
-  local schedule=${1:-} installed checksum marker current remaining quoted_script
+  local schedule=${1:-} installed marker current remaining quoted_script
 
   if (( $# > 0 )); then
     valid_cron_expression "$schedule" || die 'Pass a five-field cron expression, for example "0 4 * * *".'
@@ -260,15 +320,9 @@ manage_backup_schedule() {
     flock -n "$cron_lock" || die 'Another backup schedule command is already running.'
   fi
 
-  installed=$(LC_ALL=C crontab -l 2>&1) || {
-    [[ $installed == 'no crontab for '* ]] || die "$installed"
-    installed=
-  }
-  checksum=$(printf '%s\0%s' "$project_dir" "$project" | sha256sum)
-  marker="# minecraft-backup:${checksum%% *}"
-  current=$(awk -v suffix=" $marker" '
-    substr($0, length($0) - length(suffix) + 1) == suffix { print $1, $2, $3, $4, $5 }
-  ' <<< "$installed")
+  installed=$(read_crontab)
+  marker=$(backup_schedule_marker)
+  current=$(read_backup_schedule "$marker" <<< "$installed")
 
   if [[ -z $schedule && ( $action == backup-schedule || -z $current ) ]]; then
     printf '%s\n' "${current:-No backup schedule for $project.}"
@@ -295,6 +349,64 @@ manage_backup_schedule() {
     printf 'Backup schedule for %s is %s\n' "$project" "$schedule"
   else
     printf 'Removed the backup schedule for %s.\n' "$project"
+  fi
+}
+
+world_storage_info() {
+  compose exec -T minecraft-server bash -s <<'WORLD'
+set -euo pipefail
+world=$(sed -n 's/^[[:space:]]*level-name[[:space:]]*=[[:space:]]*//p' /data/server.properties | tail -n 1)
+world=${world:-world}
+if [[ $world != /* ]]; then
+  world=/data/$world
+fi
+du -sh -- "$world" | cut -f1
+if [[ -f $world/level.dat ]]; then
+  stat -c '%Y' -- "$world/level.dat"
+fi
+WORLD
+}
+
+query_world_time() {
+  local response
+  response=$(rcon "$1") || return
+  [[ $response =~ $2 ]] || return 1
+  printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
+show_server_info() {
+  local storage day ticks minutes save_time schedule
+  local -a world=()
+
+  compose ps -a minecraft-server
+  if [[ $(compose ps --status running --format '{{.Health}}' minecraft-server) == healthy ]]; then
+    rcon list || printf 'Online players: unavailable\n'
+    if storage=$(world_storage_info 2>/dev/null); then
+      mapfile -t world <<< "$storage"
+    fi
+    printf 'World size: %s\n' "${world[0]:-unavailable}"
+
+    if ticks=$(query_world_time 'time of minecraft:overworld query time' '^Clock minecraft:overworld is at ([0-9]+) tick\(s\)$' 2>/dev/null); then
+      day=$(( ticks / 24000 ))
+    else
+      day=$(query_world_time 'time query day' '^The time is ([0-9]+)$' 2>/dev/null) || day=unavailable
+    fi
+    printf 'Minecraft day: %s\n' "$day"
+    if ticks=$(query_world_time 'time query gametime' 'time is ([0-9]+)( tick\(s\))?$' 2>/dev/null); then
+      minutes=$(( ticks / 1200 ))
+      printf 'World play time at 20 TPS: %dd %02dh %02dm\n' \
+        "$(( minutes / 1440 ))" "$(( minutes % 1440 / 60 ))" "$(( minutes % 60 ))"
+    fi
+    if [[ ${world[1]:-} =~ ^[0-9]+$ ]]; then
+      save_time=$(date -d "@${world[1]}" '+%Y-%m-%d %H:%M:%S %Z')
+      printf 'Last world save (level.dat): %s\n' "$save_time"
+    fi
+  fi
+
+  if schedule=$(read_crontab 2>/dev/null | read_backup_schedule "$(backup_schedule_marker)"); then
+    printf 'Backup schedule: %s\n' "${schedule:-not set}"
+  else
+    printf 'Backup schedule: unavailable\n'
   fi
 }
 
@@ -333,12 +445,7 @@ case $action in
     compose stop minecraft-server
     compose up --wait --wait-timeout 300 --no-recreate minecraft-server
     ;;
-  info)
-    compose ps -a minecraft-server
-    if [[ $(compose ps --status running --format '{{.Health}}' minecraft-server) == healthy ]]; then
-      rcon list
-    fi
-    ;;
+  info) show_server_info ;;
   logs) compose logs --follow minecraft-server ;;
   save) rcon 'save-all flush' ;;
   backup) snapshot manual ;;
