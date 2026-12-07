@@ -1,6 +1,6 @@
 # Сервер Minecraft в Docker
 
-[Compose](../docker-compose.yaml) запускает один сервис на фиксированном образе `itzg/minecraft-server` с Java 25. Образ скачивает JAR выбранной версии, настраивает `server.properties` и генерирует пароль RCON при запуске. RCON-клиент работает внутри контейнера. На хосте публикуется игровой порт.
+[Compose](../docker-compose.yaml) запускает Minecraft на фиксированном образе `itzg/minecraft-server` с Java 25. Образ скачивает JAR выбранной версии, настраивает `server.properties` и генерирует пароль RCON при запуске. RCON-клиент работает внутри контейнера. На хосте публикуется игровой порт.
 
 ## Версия, память и несколько серверов
 
@@ -24,6 +24,46 @@
 ./minecraft-server.sh --server vanilla-old start --version 1.20.4 --image-tag 2026.11.1-java17
 ./minecraft-server.sh --server forge-old start --version 1.20.1 --type FORGE --forge-version 47.4.16 --image-tag 2026.11.1-java17 --xmx 5G
 ```
+
+## Мониторинг Vanilla в Prometheus
+
+Мониторинг включается для выбранного сервера командой `start`. Включение меняет параметры запуска JVM и перезапускает игровой контейнер.
+
+```bash
+./minecraft-server.sh --server survival start --monitoring true --telegraf-port 9273
+./minecraft-server.sh --server survival info
+```
+
+[Telegraf](https://docs.influxdata.com/telegraf/v1/examples/scrape-prometheus/) собирает все метрики в одном `/metrics`. Для Prometheus укажите опубликованный адрес Telegraf, который выводят `start` и `info`. По умолчанию основной сервер использует `127.0.0.1:9273`. Для именованного сервера Docker выбирает свободный порт, если не задать `--telegraf-port`. Значение `0` явно включает автоматический выбор. Автоматический порт может меняться при перезапуске.
+
+| Метка `exporter` | Метрики |
+| --- | --- |
+| `mc-monitor` | Доступность, число игроков, лимит игроков и время ответа на игровой запрос статуса |
+| `jmx` | Среднее время тика в `minecraft_tick_duration_seconds`, память JVM и сборка мусора |
+| `node_exporter` | Метрики хоста и размер мира из textfile collector |
+
+Для Prometheus на другой машине передайте `--metrics-bind IP` с адресом интерфейса хоста, доступным сборщику. В общей сети Docker Prometheus может опрашивать `telegraf:9273`. Telegraf обращается к `node_exporter` через шлюз Docker на порту `9100`. Для другого адреса задайте переменную `MINECRAFT_NODE_EXPORTER_URL` при запуске. Чтобы получать только textfile-метрики, задайте `http://host.docker.internal:9100/metrics?collect%5B%5D=textfile`.
+
+За игровую доступность отвечает `minecraft_status_healthy`, а `up` у единого таргета показывает доступность Telegraf. Для `mc-monitor` Minecraft должен отвечать на запросы списка серверов (`enable-status=true`).
+
+Флаг `--telegraf false` возвращает прямую публикацию портов `mc-monitor` и JMX. В этом режиме действуют `--metrics-port` и `--jmx-metrics-port`. Для основного сервера их значения по умолчанию — `9250` и `9404`, для именованных порты выбираются автоматически.
+
+При включении выставляется `enable-jmx-monitoring=true` и подключается Java-агент. Чтобы отключить мониторинг, запустите `./minecraft-server.sh --server survival start --monitoring false`. Команда `configure` сохраняет параметры мониторинга для следующего `start`.
+
+### Размер мира через node_exporter
+
+При `start --monitoring true` скрипт автоматически ищет запущенную службу `node_exporter.service` или `prometheus-node-exporter.service`. Если [textfile collector](https://github.com/prometheus/node_exporter#textfile-collector) уже настроен, используется его каталог. При запуске от root скрипт может настроить совместимую службу через drop-in `90-minecraft-textfile.conf`, перезапустить экспортёр и проверить новый параметр. Для нового каталога используется `/var/lib/node_exporter/textfile_collector`. Если проверка не проходит, drop-in удаляется и служба запускается с прежней конфигурацией.
+
+Флаг `--world-metrics-dir auto` включает обнаружение отдельно от остальных метрик. Для ручного подключения укажите существующий каталог, который экспортёр читает через `--collector.textfile.directory`. Для контейнерного `node_exporter` укажите путь его точки монтирования на хосте.
+
+```bash
+./minecraft-server.sh --server survival start \
+  --world-metrics-dir /var/lib/node_exporter/textfile_collector
+```
+
+Сборщик измеряет занятое на диске пространство каталога мира по `level-name` после запуска Minecraft и затем каждые пять минут. Файл `minecraft-world-size-survival.prom` появится в указанном каталоге, а метрика `minecraft_world_size_bytes{server="survival"}` — в общем таргете Telegraf и в `node_exporter`.
+
+При штатной остановке файл метрики удаляется. Флаг `--world-metrics-dir off` отключает сбор для выбранного сервера. Настроенный каталог textfile collector доступен остальным сборщикам на хосте.
 
 ## Обновление и резервные копии
 

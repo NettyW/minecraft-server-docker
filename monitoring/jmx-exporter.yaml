@@ -1,0 +1,8 @@
+includeObjectNames:
+  - "net.minecraft.server:type=Server"
+rules:
+  - pattern: 'net.minecraft.server<type=Server><>averageTickTime'
+    name: minecraft_tick_duration_seconds
+    help: Average Minecraft server tick duration in seconds.
+    valueFactor: 0.001
+    type: GAUGE

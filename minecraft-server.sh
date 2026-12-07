@@ -28,6 +28,13 @@ Options for configure, start and upgrade, saved for the selected server:
   --image-tag TAG            itzg image tag, e.g. 2026.11.1-java17
   --forge-version VERSION    Forge loader version
   --uid ID --gid ID          User and group IDs for server data
+  --monitoring true|false    Enable or disable Prometheus monitoring for Vanilla
+  --telegraf true|false      Use one metrics endpoint (default true when monitoring)
+  --telegraf-port PORT       Host port for the combined endpoint, or 0 for automatic
+  --metrics-port PORT        Direct Minecraft metrics port with --telegraf false
+  --jmx-metrics-port PORT    Direct JVM metrics port with --telegraf false
+  --metrics-bind IP          Bind address for published metrics (default 127.0.0.1)
+  --world-metrics-dir PATH   node_exporter textfile directory, auto, or off
   --keep-hourly COUNT        Hourly backup intervals to keep
   --keep-daily COUNT         Daily backup intervals to keep
   --keep-weekly COUNT        Weekly backup intervals to keep
@@ -41,6 +48,11 @@ HELP
 die() {
   printf '%s\n' "$*" >&2
   exit 1
+}
+
+validate_world_metrics_dir() {
+  [[ $1 == auto || $1 == off || ( $1 == /* && $1 != *$'\n'* && $1 != *$'\r'* ) ]] ||
+    die 'World metrics directory must be an absolute path, auto, or off.'
 }
 
 server=
@@ -78,6 +90,13 @@ if [[ $action == start || $action == upgrade || $action == configure ]]; then
       --forge-version) key=MINECRAFT_FORGE_VERSION ;;
       --uid) key=MINECRAFT_UID ;;
       --gid) key=MINECRAFT_GID ;;
+      --monitoring) key=MINECRAFT_MONITORING ;;
+      --telegraf) key=MINECRAFT_TELEGRAF ;;
+      --telegraf-port) key=MINECRAFT_TELEGRAF_PORT ;;
+      --metrics-port) key=MINECRAFT_METRICS_PORT ;;
+      --jmx-metrics-port) key=MINECRAFT_JMX_METRICS_PORT ;;
+      --metrics-bind) key=MINECRAFT_METRICS_BIND ;;
+      --world-metrics-dir) key=MINECRAFT_WORLD_METRICS_DIR ;;
       --keep-hourly) key=MINECRAFT_BACKUP_KEEP_HOURLY ;;
       --keep-daily) key=MINECRAFT_BACKUP_KEEP_DAILY ;;
       --keep-weekly) key=MINECRAFT_BACKUP_KEEP_WEEKLY ;;
@@ -85,10 +104,18 @@ if [[ $action == start || $action == upgrade || $action == configure ]]; then
       *) die "Unknown option: $option" ;;
     esac
     case $option in
-      --port)
+      --port|--telegraf-port|--metrics-port|--jmx-metrics-port)
         [[ $value =~ ^(0|[1-9][0-9]{0,4})$ ]] && (( value <= 65535 )) ||
           die 'Port must be between 0 and 65535.'
         ;;
+      --monitoring|--telegraf)
+        [[ $value == true || $value == false ]] || die "$option must be true or false."
+        ;;
+      --metrics-bind)
+        [[ $value =~ ^[[:xdigit:].:]+$ && ( $value == *.* || $value == *:* ) ]] ||
+          die 'Metrics bind address must be an IP address.'
+        ;;
+      --world-metrics-dir) validate_world_metrics_dir "$value" ;;
       --uid|--gid|--keep-*)
         [[ $value =~ ^[0-9]{1,9}$ ]] || die "Expected a non-negative integer for $option."
         ;;
@@ -157,6 +184,7 @@ esac
 settings_dir=$project_dir/.minecraft-server
 settings_file=$settings_dir/$project.env
 env_files=(--env-file /dev/null)
+metrics_profiles=(--profile monitoring --profile world-metrics)
 
 if [[ $project == "$default_project" ]]; then
   if [[ -f .env ]]; then
@@ -166,15 +194,59 @@ else
   export MINECRAFT_DATA_DIR=./minecraft-data-$project
   export MINECRAFT_BACKUP_DIR=./minecraft-data-backup-$project
   export MINECRAFT_DEFAULT_PORT=0
+  export MINECRAFT_DEFAULT_METRICS_PORT=0
+  export MINECRAFT_DEFAULT_JMX_METRICS_PORT=0
+  export MINECRAFT_DEFAULT_TELEGRAF_PORT=0
 fi
 
 compose() {
-  local files=("${env_files[@]}")
+  local files=(-f docker-compose.yaml)
+  if [[ ${1:-} == --monitoring ]]; then
+    files+=(-f docker-compose.monitoring.yaml)
+    shift
+    if [[ ${1:-} == --telegraf ]]; then
+      files+=(-f docker-compose.telegraf.yaml)
+      shift
+    fi
+  fi
+  files+=("${env_files[@]}")
   if [[ -f $settings_file ]]; then
     files+=(--env-file "$settings_file")
   fi
-  docker compose -f docker-compose.yaml -p "$project" "${files[@]}" "$@"
+  docker compose -p "$project" "${files[@]}" "$@"
 }
+
+planned_metrics() (
+  local key value environment enabled= type=VANILLA world_metrics_dir= telegraf=true
+
+  for key in "${!settings[@]}"; do
+    export "$key=${settings[$key]}"
+  done
+  environment=$(compose config --environment) || exit 1
+  while IFS='=' read -r key value; do
+    case $key in
+      MINECRAFT_MONITORING) enabled=$value ;;
+      MINECRAFT_TELEGRAF) telegraf=${value:-true} ;;
+      MINECRAFT_TYPE) type=${value:-VANILLA} ;;
+      MINECRAFT_WORLD_METRICS_DIR) world_metrics_dir=$value ;;
+    esac
+  done <<< "$environment"
+
+  case $enabled in
+    true) [[ ${type^^} == VANILLA ]] || die 'Monitoring requires server type VANILLA.' ;;
+    false|'') ;;
+    *) die 'Monitoring must be true or false.' ;;
+  esac
+  if [[ -z $world_metrics_dir ]]; then
+    world_metrics_dir=off
+    if [[ $enabled == true ]]; then
+      world_metrics_dir=auto
+    fi
+  fi
+  [[ $telegraf == true || $telegraf == false ]] || die 'Telegraf must be true or false.'
+  validate_world_metrics_dir "$world_metrics_dir"
+  printf '%s\n' "$enabled" "$world_metrics_dir" "$telegraf"
+)
 
 save_settings() {
   local key value temporary
@@ -182,6 +254,11 @@ save_settings() {
   for key in "${!settings[@]}"; do
     export "$key=${settings[$key]}"
   done
+
+  if [[ ${settings[MINECRAFT_WORLD_METRICS_DIR]+selected} ]]; then
+    value=${settings[MINECRAFT_WORLD_METRICS_DIR]}
+    settings[MINECRAFT_WORLD_METRICS_DIR]="'${value//\'/\\\'}'"
+  fi
 
   if [[ -f $settings_file ]]; then
     while IFS='=' read -r key value; do
@@ -353,18 +430,7 @@ manage_backup_schedule() {
 }
 
 world_storage_info() {
-  compose exec -T minecraft-server bash -s <<'WORLD'
-set -euo pipefail
-world=$(sed -n 's/^[[:space:]]*level-name[[:space:]]*=[[:space:]]*//p' /data/server.properties | tail -n 1)
-world=${world:-world}
-if [[ $world != /* ]]; then
-  world=/data/$world
-fi
-du -sh -- "$world" | cut -f1
-if [[ -f $world/level.dat ]]; then
-  stat -c '%Y' -- "$world/level.dat"
-fi
-WORLD
+  compose exec -T minecraft-server bash -s -- info < scripts/world-storage.sh
 }
 
 query_world_time() {
@@ -372,6 +438,19 @@ query_world_time() {
   response=$(rcon "$1") || return
   [[ $response =~ $2 ]] || return 1
   printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
+show_monitoring_ports() {
+  local address
+  if address=$(compose --profile monitoring port telegraf 9273 2>/dev/null) && [[ -n $address ]]; then
+    printf 'Prometheus metrics: http://%s/metrics\n' "$address"
+  fi
+  if address=$(compose --profile monitoring port mc-monitor 8080 2>/dev/null) && [[ -n $address ]]; then
+    printf 'Minecraft metrics: http://%s/metrics\n' "$address"
+  fi
+  if address=$(compose port minecraft-server 9404 2>/dev/null) && [[ -n $address ]]; then
+    printf 'JMX metrics: http://%s/metrics\n' "$address"
+  fi
 }
 
 show_server_info() {
@@ -403,6 +482,7 @@ show_server_info() {
     fi
   fi
 
+  show_monitoring_ports
   if schedule=$(read_crontab 2>/dev/null | read_backup_schedule "$(backup_schedule_marker)"); then
     printf 'Backup schedule: %s\n' "${schedule:-not set}"
   else
@@ -425,25 +505,76 @@ esac
 case $action in
   configure)
     [[ ${settings[*]+selected} ]] || die "Pass at least one setting. See help."
+    planned_metrics >/dev/null
     save_settings
     printf "Saved configuration for %s.\n" "$project"
     ;;
   start|upgrade)
+    preview=$(planned_metrics)
+    mapfile -t metrics_settings <<< "$preview"
+    monitoring=${metrics_settings[0]}
+    world_metrics_dir=${metrics_settings[1]}
+    telegraf=${metrics_settings[2]}
     if [[ $action == upgrade || ${settings[MINECRAFT_VERSION]+selected} ]]; then
       snapshot leave-stopped
     fi
     if [[ ${settings[*]+selected} ]]; then
       save_settings
     fi
-    compose up --wait --wait-timeout 300 --remove-orphans minecraft-server
+    services=(minecraft-server)
+    disabled_services=()
+    compose_files=()
+    if [[ $monitoring == true ]]; then
+      compose_files+=(--monitoring)
+      services+=(mc-monitor)
+    else
+      disabled_services+=(mc-monitor)
+      if [[ $monitoring == false ]]; then
+        export CUSTOM_SERVER_PROPERTIES=enable-jmx-monitoring=false
+      fi
+    fi
+    if [[ $monitoring == true && $telegraf == true ]]; then
+      compose_files+=(--telegraf)
+      services+=(telegraf)
+    else
+      disabled_services+=(telegraf)
+    fi
+    if [[ $world_metrics_dir == auto ]] && detected_dir=$(bash scripts/node-exporter.sh); then
+      validate_world_metrics_dir "$detected_dir"
+      world_metrics_dir=$detected_dir
+      export MINECRAFT_WORLD_METRICS_DIR=$world_metrics_dir
+      printf 'World size metrics: node_exporter textfile directory %s\n' "$world_metrics_dir"
+    fi
+    case $world_metrics_dir in
+      off) disabled_services+=(world-metrics) ;;
+      auto) ;;
+      *) services+=(world-metrics) ;;
+    esac
+
+    if [[ $monitoring == true && $telegraf == false ]] &&
+      [[ -n $(compose --profile monitoring ps -q telegraf) ]]; then
+      compose --profile monitoring stop telegraf
+    fi
+    compose "${compose_files[@]}" "${metrics_profiles[@]}" up --wait --wait-timeout 300 --remove-orphans "${services[@]}"
+    if (( ${#disabled_services[@]} > 0 )) &&
+      [[ -n $(compose "${metrics_profiles[@]}" ps -a -q "${disabled_services[@]}") ]]; then
+      compose "${metrics_profiles[@]}" rm --stop --force "${disabled_services[@]}"
+    fi
     compose port minecraft-server 25565
+    show_monitoring_ports
     ;;
-  stop) compose stop minecraft-server ;;
+  stop) compose "${metrics_profiles[@]}" stop minecraft-server mc-monitor telegraf world-metrics ;;
   restart)
     container_id=$(compose ps -a -q minecraft-server)
     [[ -n $container_id ]] || die 'Server container does not exist. Use start first.'
-    compose stop minecraft-server
-    compose up --wait --wait-timeout 300 --no-recreate minecraft-server
+    services=(minecraft-server)
+    for service in mc-monitor telegraf world-metrics; do
+      if [[ -n $(compose "${metrics_profiles[@]}" ps -a -q "$service") ]]; then
+        services+=("$service")
+      fi
+    done
+    compose "${metrics_profiles[@]}" stop "${services[@]}"
+    compose "${metrics_profiles[@]}" up --wait --wait-timeout 300 --no-recreate "${services[@]}"
     ;;
   info) show_server_info ;;
   logs) compose logs --follow minecraft-server ;;

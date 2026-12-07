@@ -1,0 +1,15 @@
+services:
+  minecraft-server:
+    image: minecraft-server-monitoring:${MINECRAFT_IMAGE_TAG:-2026.11.1-java25}
+    pull_policy: build
+    build:
+      context: ./monitoring
+      args:
+        MINECRAFT_IMAGE_TAG: "${MINECRAFT_IMAGE_TAG:-2026.11.1-java25}"
+    environment:
+      CUSTOM_SERVER_PROPERTIES: "enable-jmx-monitoring=true"
+      JVM_OPTS: "-javaagent:/opt/monitoring/jmx-exporter.jar=9404:/opt/monitoring/jmx-exporter.yaml"
+    ports:
+      - target: 9404
+        published: "${MINECRAFT_JMX_METRICS_PORT:-${MINECRAFT_DEFAULT_JMX_METRICS_PORT:-9404}}"
+        host_ip: "${MINECRAFT_METRICS_BIND:-127.0.0.1}"

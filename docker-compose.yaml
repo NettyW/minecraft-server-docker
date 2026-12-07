@@ -12,11 +12,72 @@ services:
       GID: "${MINECRAFT_GID:-1000}"
       ENABLE_RCON: "true"
       REPLACE_ENV_VARIABLES: "false"
+      CUSTOM_SERVER_PROPERTIES:
     ports:
       - "${MINECRAFT_PORT:-${MINECRAFT_DEFAULT_PORT:-25565}}:25565"
     volumes:
       - "${MINECRAFT_DATA_DIR:-./minecraft-data}:/data"
     stop_grace_period: 2m
+    restart: unless-stopped
+
+  mc-monitor:
+    profiles: [monitoring]
+    image: itzg/mc-monitor:0.17.0
+    command: ["export-for-prometheus", "-servers", "minecraft-server:25565", "-timeout", "3s"]
+    ports:
+      - target: 8080
+        published: "${MINECRAFT_METRICS_PORT:-${MINECRAFT_DEFAULT_METRICS_PORT:-9250}}"
+        host_ip: "${MINECRAFT_METRICS_BIND:-127.0.0.1}"
+    restart: unless-stopped
+
+  telegraf:
+    profiles: [monitoring]
+    image: telegraf:1.39.3-alpine
+    depends_on:
+      minecraft-server:
+        condition: service_healthy
+      mc-monitor:
+        condition: service_started
+    environment:
+      NODE_EXPORTER_URL: "${MINECRAFT_NODE_EXPORTER_URL:-http://host.docker.internal:9100/metrics}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - target: 9273
+        published: "${MINECRAFT_TELEGRAF_PORT:-${MINECRAFT_DEFAULT_TELEGRAF_PORT:-9273}}"
+        host_ip: "${MINECRAFT_METRICS_BIND:-127.0.0.1}"
+    volumes:
+      - ./monitoring/telegraf.conf:/etc/telegraf/telegraf.conf:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9273/metrics"]
+      interval: 5s
+      timeout: 2s
+      retries: 6
+    restart: unless-stopped
+
+  world-metrics:
+    profiles: [world-metrics]
+    image: *minecraft-image
+    network_mode: none
+    depends_on:
+      minecraft-server:
+        condition: service_healthy
+    environment:
+      MINECRAFT_SERVER_NAME: "${COMPOSE_PROJECT_NAME}"
+    volumes:
+      - "${MINECRAFT_DATA_DIR:-./minecraft-data}:/data:ro"
+      - ./scripts/world-storage.sh:/usr/local/bin/world-storage.sh:ro
+      - type: bind
+        source: "${MINECRAFT_WORLD_METRICS_DIR:-/dev/null}"
+        target: /metrics
+        bind:
+          create_host_path: false
+    entrypoint: ["/bin/bash", "/usr/local/bin/world-storage.sh", "metrics"]
+    healthcheck:
+      test: ["CMD-SHELL", "test -s /metrics/minecraft-world-size-$$MINECRAFT_SERVER_NAME.prom"]
+      interval: 5s
+      timeout: 2s
+      retries: 6
     restart: unless-stopped
 
   backup:
