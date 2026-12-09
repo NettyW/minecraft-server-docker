@@ -25,6 +25,19 @@
 ./minecraft-server.sh --server forge-old start --version 1.20.1 --type FORGE --forge-version 47.4.16 --image-tag 2026.11.1-java17 --xmx 5G
 ```
 
+## TPS в списке игроков
+
+Датапак [tab-tps](../datapacks/tab-tps) для Vanilla 26.3 показывает в TAB общий TPS рядом с ником одного из игроков. Для этой строки датапак пропускает наблюдателей, поскольку клиент скрывает их значения scoreboard. TPS рассчитывается по реальному времени выполнения 100 игровых тиков. Показатель обновляется примерно каждые пять секунд при 20 TPS. Датапак занимает единственный слот `list` и заменяет существующий столбец scoreboard в TAB. Рядом с никами остаются штатные полоски пинга.
+
+Скопируйте папку `datapacks/tab-tps` из репозитория в `datapacks/` активного мира рядом с его `level.dat`. На запущенном сервере сделайте `/reload` из игры с правами администратора или через RCON. Перезапуск контейнера не требуется.
+
+```bash
+./minecraft-server.sh --server survival command reload
+./minecraft-server.sh --server survival command "datapack list enabled"
+```
+
+Если `file/tab-tps` остался в списке доступных пакетов, включите его через `/datapack enable "file/tab-tps"`. Чтобы убрать показатель, отключите пакет через `/datapack disable "file/tab-tps"` и удалите его цели командами `/scoreboard objectives remove tab_tps` и `/scoreboard objectives remove tab_tps_calc`. Часы удаляются командой `/stopwatch remove tab_tps:sample`.
+
 ## Мониторинг Vanilla в Prometheus
 
 Мониторинг включается для выбранного сервера командой `start`. Включение меняет параметры запуска JVM и перезапускает игровой контейнер.
